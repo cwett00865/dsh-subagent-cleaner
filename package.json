@@ -1,0 +1,53 @@
+{
+  "name": "dsh-subagent-cleaner",
+  "version": "1.2.1",
+  "description": "清理会话面板中已完成/超时的子智能体条目：默认只隐藏或可逆归档；另提供经二次确认的“永久删除（不可恢复）”，由 host 校验后删除子会话日志与投影缓存。",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/cwett00865/dsh-subagent-cleaner.git"
+  },
+  "homepage": "https://github.com/cwett00865/dsh-subagent-cleaner#readme",
+  "bugs": {
+    "url": "https://github.com/cwett00865/dsh-subagent-cleaner/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "subagent"
+  ],
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-primitives",
+        "@deepseek-ai/dsh-client-ui-session-panel"
+      ]
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}
