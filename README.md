@@ -19,7 +19,7 @@ target: github:cwett00865/dsh-subagent-cleaner
 
 - **仅隐藏（默认）**：只从右侧 Session 面板的「子智能体」列表里收起条目，不动会话记录、不归档工作区条目、不影响面包屑切换器或会话搜索。运行中的子智能体不会被自动隐藏。
 - **归档并移出面板**：调用 DSH 官方 `archiveSession(id, { stopActivity: true })`，把工作区里的子会话归档（从侧边栏收起、停止残留活动）并同时从面板列表移出。**归档是可逆的**，在侧边栏「已归档」筛选里可随时取消归档恢复；不会删除会话日志文件。
-- **永久删除（不可恢复）**：真正删除子智能体会话在本机的落盘数据——`D:/DSH/home/sessions/<项目>/<会话目录>/`（含完整历史消息、工具调用与输出）以及对应的投影缓存 `D:/DSH/home/storages/session_projcache/sessions/<会话>.json`。删除后无法通过「撤销」或工作区归档找回，父会话日志里已生成的消息不会被改写，但该子智能体条目会从面板消失（id 记入 `purgedIds`，即使父会话的子智能体目录仍列着它也不再显示）。
+- **永久删除（不可恢复）**：真正删除子智能体会话在本机的落盘数据——`<会话根目录>/<项目>/<会话目录>/`（含完整历史消息、工具调用与输出）以及对应的投影缓存 `<DSH home>/storages/session_projcache/sessions/<会话>.json`。会话根目录取自当前运行中的 `sessionPersistence` 服务（即本机实际使用的目录，如 `~/.dsh/sessions` 或 `%DSH_HOME%/sessions`），不再写死某台机器的路径。删除后无法通过「撤销」或工作区归档找回，父会话日志里已生成的消息不会被改写，但该子智能体条目会从面板消失（id 记入 `purgedIds`，即使父会话的子智能体目录仍列着它也不再显示）。
 
 「超过 3 天未完成」指状态不是「已完成」（`done`）也不是「运行中」（`running`）（例如 `inactive` 挂起、429 限流中断、异常中止等），且最后活动时间距今超过 3 天（取条目时间戳、会话 `updatedAt`、最后一轮结束时间中的最新值）。**运行中的子智能体永远不会被自动隐藏、归档或永久删除。**
 
@@ -55,16 +55,24 @@ target: github:cwett00865/dsh-subagent-cleaner
 2. **单行右键**：在会话面板「子智能体」分组中右键任意一行，可单独隐藏该行、恢复显示，或对非运行中的子智能体单独执行「永久删除此子智能体的对话（不可恢复）…」。
 3. **撤销**：每次隐藏或切换自动隐藏后，底部提示条会提供「撤销」按钮（永久删除不提供撤销）。
 
+## 路径解析（跨机器通用）
+
+- 会话根目录：优先取运行中的 `sessionPersistence` 服务的 `root`（在每次删除请求时惰性获取，避免插件加载早于持久化服务）；也可用环境变量 `DSH_SUBAGENT_CLEANER_SESSIONS_ROOT` 或插件配置 `sessionsRoot` 显式指定。
+- 投影缓存目录：默认取会话根目录同级的 `storages/session_projcache/sessions`；可用 `DSH_SUBAGENT_CLEANER_PROJCACHE_ROOT` 或配置 `projCacheRoot` 覆盖。
+- DSH home：`DSH_HOME`（支持 `~` 展开），未设置时为当前系统用户主目录下的 `.dsh`（与 `@deepseek-ai/dsh-home-paths` 一致）。
+- 服务端状态文件：`<DSH home>/profiles/<DSH_PROFILE 或 desktop>/data/subagent-cleaner-state.json`；可用 `DSH_SUBAGENT_CLEANER_STATE_FILE` 或配置 `stateFile` 覆盖。
+- `GET /subagent-cleaner/api/health` 返回的 `paths.sessionsRoot` / `paths.projCacheRoot` 可用于删除前核对实际生效的目录。
+
 ## HTTP API（host 侧）
 
-- `GET /subagent-cleaner/api/health` → `{ ok: true, name: 'dsh-subagent-cleaner', version: '1.2.1' }`
+- `GET /subagent-cleaner/api/health` → `{ ok: true, name: 'dsh-subagent-cleaner', version: '1.2.2', paths: { sessionsRoot, projCacheRoot } }`
 - `GET /subagent-cleaner/api/state` / `POST /subagent-cleaner/api/state` → 读写偏好（`hiddenIds`、`purgedIds`、自动开关；写入时 `purgedIds` 与磁盘已有值取并集）
 - `POST /subagent-cleaner/api/purge`，body `{ "ids": ["<sessionId>", ...] }`（单次最多 500 个，超过返回 400 `too-many-ids`，不会静默截断；客户端对大批量自动按每批 100 个分块发送并汇总结果）→ `{ ok: true, results: [{ id, ok, error?, notFound?, removed? }] }`；`error` 取值：`invalid-id` / `live` / `not-subagent` / `unreadable-log` / `delete-failed` / `sessions-root-unreadable`。已不存在的目录返回 `ok: true, notFound: true`（客户端据此隐藏父目录里的悬挂条目，并单独提示未找到本机会话文件）。
 
 ## 数据存放
 
 - 本地缓存：浏览器 `localStorage`（键 `dsh-subagent-cleaner:state:v1`；两个超过 3 天开关额外保存在 `dsh-subagent-cleaner:stale-prefs:v1`，兼容未重启的旧版 host）
-- 服务端持久化：`D:/DSH/home/profiles/desktop/data/subagent-cleaner-state.json`（通过 `/subagent-cleaner/api/state` 读写）
+- 服务端持久化：`<DSH home>/profiles/<DSH_PROFILE 或 desktop>/data/subagent-cleaner-state.json`（通过 `/subagent-cleaner/api/state` 读写）
 
 ## 卸载 / 回滚
 
@@ -77,4 +85,4 @@ target: github:cwett00865/dsh-subagent-cleaner
 ELECTRON_RUN_AS_NODE=1 "/d/DSH/DSH/DeepSeek Harness.exe" test/run.mjs
 ```
 
-测试覆盖：host 偏好 API、host purge 接口（删除 + 投影缓存清理、幂等 notFound、legacy `session-` 子会话、根会话/无 parent/身份不符拒绝、live 拒绝、删除前逐目录复查 live、超量批次 400 拒绝、路径穿越拒绝、state 保留并单调累积 `purgedIds`）、客户端纯函数（`purgedIds` 清理、purged 项始终隐藏且优先于 override）、以及完整 `apply()` 集成流程（菜单入口与计数、运行中不可删、RiskConfirmation 勾选前后、取消、成功后隐藏与持久化、部分失败提示与重试、notFound 不谎报为已删除、混合结果分别提示、230 条分 3 批发送且每条只发一次、单个分块失败不丢其他分块、撤销不会复活已删 id）。
+测试覆盖：host 偏好 API、路径解析（`DSH_HOME`/默认 `~/.dsh`/`DSH_PROFILE`/`~` 展开、惰性取 `sessionPersistence.root`、健康检查返回生效目录）、host purge 接口（删除 + 投影缓存清理、幂等 notFound、legacy `session-` 子会话、根会话/无 parent/身份不符拒绝、live 拒绝、删除前逐目录复查 live、超量批次 400 拒绝、路径穿越拒绝、state 保留并单调累积 `purgedIds`）、客户端纯函数（`purgedIds` 清理、purged 项始终隐藏且优先于 override）、以及完整 `apply()` 集成流程（菜单入口与计数、运行中不可删、RiskConfirmation 勾选前后、取消、成功后隐藏与持久化、部分失败提示与重试、notFound 不谎报为已删除、混合结果分别提示、230 条分 3 批发送且每条只发一次、单个分块失败不丢其他分块、撤销不会复活已删 id）。

@@ -10,16 +10,35 @@
  *    never touched. Hiding / archiving never calls this endpoint.
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import zlib from 'node:zlib'
 
-const DEFAULT_STATE_FILE = process.env.DSH_HOME
-  ? path.join(process.env.DSH_HOME, 'profiles', 'desktop', 'data', 'subagent-cleaner-state.json')
-  : 'D:/DSH/home/profiles/desktop/data/subagent-cleaner-state.json'
+/**
+ * Resolve the DSH home the same way `@deepseek-ai/dsh-home-paths` does:
+ * explicit `DSH_HOME` (with `~` expansion), else `<os homedir>/.dsh`.
+ */
+export function resolveDshHome(env = process.env, homedir = os.homedir()) {
+  const raw = typeof env.DSH_HOME === 'string' ? env.DSH_HOME.trim() : ''
+  let base
+  if (!raw) base = path.join(homedir, '.dsh')
+  else if (raw === '~') base = homedir
+  else if (raw.startsWith('~/') || raw.startsWith('~\\')) base = path.join(homedir, raw.slice(2))
+  else base = raw
+  return path.resolve(base)
+}
 
-const DEFAULT_SESSIONS_ROOT = process.env.DSH_HOME
-  ? path.join(process.env.DSH_HOME, 'sessions')
-  : 'D:/DSH/home/sessions'
+/** Default locations derived from the DSH home; never hard-code a machine-specific drive. */
+export function defaultPaths(env = process.env, homedir = os.homedir()) {
+  const home = resolveDshHome(env, homedir)
+  const profileRaw = typeof env.DSH_PROFILE === 'string' ? env.DSH_PROFILE.trim() : ''
+  const profile = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(profileRaw) ? profileRaw : 'desktop'
+  return {
+    home,
+    stateFile: path.join(home, 'profiles', profile, 'data', 'subagent-cleaner-state.json'),
+    sessionsRoot: path.join(home, 'sessions'),
+  }
+}
 
 const MAX_IDS = 20000
 const MAX_PURGE_BATCH = 500
@@ -222,18 +241,26 @@ export async function purgeMany(ids, opts) {
 }
 
 export function apply(ctx, config = {}) {
-  const stateFile = config.stateFile || process.env.DSH_SUBAGENT_CLEANER_STATE_FILE || DEFAULT_STATE_FILE
+  const defaults = defaultPaths()
+  const stateFile = config.stateFile || process.env.DSH_SUBAGENT_CLEANER_STATE_FILE || defaults.stateFile
   const logger = ctx.logger
   const getService = (name) => {
     try { return typeof ctx.get === 'function' ? ctx.get(name) : undefined } catch (_) { return undefined }
   }
-  const sessionsRoot = config.sessionsRoot
-    || process.env.DSH_SUBAGENT_CLEANER_SESSIONS_ROOT
-    || getService('sessionPersistence')?.root
-    || DEFAULT_SESSIONS_ROOT
-  const projCacheRoot = config.projCacheRoot
-    || process.env.DSH_SUBAGENT_CLEANER_PROJCACHE_ROOT
-    || path.join(path.dirname(sessionsRoot), 'storages', 'session_projcache', 'sessions')
+  const configuredSessionsRoot = config.sessionsRoot || process.env.DSH_SUBAGENT_CLEANER_SESSIONS_ROOT || ''
+  const configuredProjCacheRoot = config.projCacheRoot || process.env.DSH_SUBAGENT_CLEANER_PROJCACHE_ROOT || ''
+  // Resolved lazily: sessionPersistence may register after this plugin, and its root is the
+  // authoritative location for the running installation (DSH_HOME, portable home, profile).
+  const resolveSessionsRoot = () => {
+    if (configuredSessionsRoot) return configuredSessionsRoot
+    const liveRoot = getService('sessionPersistence')?.root
+    if (typeof liveRoot === 'string' && liveRoot) return liveRoot
+    return defaults.sessionsRoot
+  }
+  const resolveProjCacheRoot = (sessionsRoot) => {
+    if (configuredProjCacheRoot) return configuredProjCacheRoot
+    return path.join(path.dirname(sessionsRoot), 'storages', 'session_projcache', 'sessions')
+  }
 
   function readState() {
     try {
@@ -291,7 +318,13 @@ export function apply(ctx, config = {}) {
       try {
         const url = new URL(req.url ?? '/', 'http://dsh.internal')
         if (url.pathname === '/subagent-cleaner/api/health') {
-          send(200, { ok: true, name: 'dsh-subagent-cleaner', version: '1.2.1' })
+          const currentSessionsRoot = resolveSessionsRoot()
+          send(200, {
+            ok: true,
+            name: 'dsh-subagent-cleaner',
+            version: '1.2.2',
+            paths: { sessionsRoot: currentSessionsRoot, projCacheRoot: resolveProjCacheRoot(currentSessionsRoot) },
+          })
           return
         }
         if (url.pathname === '/subagent-cleaner/api/state') {
@@ -323,6 +356,8 @@ export function apply(ctx, config = {}) {
             send(400, { ok: false, error: 'too-many-ids' })
             return
           }
+          const sessionsRoot = resolveSessionsRoot()
+          const projCacheRoot = resolveProjCacheRoot(sessionsRoot)
           const results = await purgeMany(body.ids, { sessionsRoot, projCacheRoot, getService })
           const okCount = results.filter(r => r.ok).length
           logger?.info?.(`dsh-subagent-cleaner: purge ${okCount}/${results.length} ok`)
@@ -342,5 +377,5 @@ export function apply(ctx, config = {}) {
       webCtx.effect(() => webCtx.webServer.register(route), 'dsh-subagent-cleaner: http api')
     })
   }
-  ctx.logger?.info?.(`dsh-subagent-cleaner: loaded (state: ${stateFile}; sessions: ${sessionsRoot})`)
+  ctx.logger?.info?.(`dsh-subagent-cleaner: loaded (state: ${stateFile}; sessions: ${resolveSessionsRoot()})`)
 }

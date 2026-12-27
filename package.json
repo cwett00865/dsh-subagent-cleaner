@@ -1,6 +1,6 @@
 {
   "name": "dsh-subagent-cleaner",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "清理会话面板中已完成/超时的子智能体条目：默认只隐藏或可逆归档；另提供经二次确认的“永久删除（不可恢复）”，由 host 校验后删除子会话日志与投影缓存。",
   "license": "MIT",
   "repository": {

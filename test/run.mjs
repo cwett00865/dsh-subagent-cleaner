@@ -2,6 +2,7 @@
  * Unit tests for dsh-subagent-cleaner (runs in plain Node / Electron-as-node, zero deps).
  */
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import vm from 'node:vm'
 import zlib from 'node:zlib'
@@ -234,6 +235,95 @@ assert(purgeRoute && purgeRoute.path === '/subagent-cleaner/api', 'second host r
   fs.rmSync(tmpHome, { recursive: true, force: true })
 }
 console.log('✓ host purge tests passed')
+
+// ── Generic path resolution tests ────────────────────────────────────────────
+{
+  const fakeHome = path.join(tmpHome, 'fake-user')
+  const pDefault = hostMod.defaultPaths({}, fakeHome)
+  assert.equal(pDefault.home, path.resolve(fakeHome, '.dsh'))
+  assert.equal(pDefault.sessionsRoot, path.join(pDefault.home, 'sessions'))
+  assert.equal(pDefault.stateFile, path.join(pDefault.home, 'profiles', 'desktop', 'data', 'subagent-cleaner-state.json'))
+
+  const pTilde = hostMod.defaultPaths({ DSH_HOME: '~/portable', DSH_PROFILE: 'web' }, fakeHome)
+  assert.equal(pTilde.home, path.resolve(fakeHome, 'portable'))
+  assert.equal(pTilde.sessionsRoot, path.join(pTilde.home, 'sessions'))
+  assert.equal(pTilde.stateFile, path.join(pTilde.home, 'profiles', 'web', 'data', 'subagent-cleaner-state.json'))
+
+  const customHome = path.join(tmpHome, 'custom-home')
+  const pCustom = hostMod.defaultPaths({ DSH_HOME: customHome, DSH_PROFILE: '../evil' }, fakeHome)
+  assert.equal(pCustom.home, customHome)
+  assert.equal(pCustom.stateFile, path.join(customHome, 'profiles', 'desktop', 'data', 'subagent-cleaner-state.json'), 'unsafe profile name falls back to desktop')
+
+  // The persistence service may register after this plugin: health and purge must resolve its root lazily.
+  const svcHome = path.join(tmpHome, 'svc-home')
+  const svcSessions = path.join(svcHome, 'sessions')
+  const svcProjCache = path.join(svcHome, 'storages', 'session_projcache', 'sessions')
+  const svcProjDir = path.join(svcSessions, 'projSvc')
+  fs.mkdirSync(svcProjDir, { recursive: true })
+  fs.mkdirSync(svcProjCache, { recursive: true })
+  const ID_SVC = '88888888-8888-4888-8888-888888888888'
+  const svcDir = path.join(svcProjDir, hostMod.encodeSegment(ID_SVC))
+  fs.mkdirSync(svcDir, { recursive: true })
+  fs.writeFileSync(path.join(svcDir, 'session.v4.jsonl.zstd'), zlib.zstdCompressSync(Buffer.from(JSON.stringify({ type: 'session', version: 4, id: ID_SVC, cwd: 'C:\\\\x', parentSession: 'session-root', origin: 'subagent', delegationDepth: 1 }) + '\n')))
+  fs.writeFileSync(path.join(svcProjCache, hostMod.encodeSegment(ID_SVC) + '.json'), '{}')
+
+  const savedEnv = {
+    DSH_HOME: process.env.DSH_HOME,
+    DSH_PROFILE: process.env.DSH_PROFILE,
+    DSH_SUBAGENT_CLEANER_SESSIONS_ROOT: process.env.DSH_SUBAGENT_CLEANER_SESSIONS_ROOT,
+    DSH_SUBAGENT_CLEANER_PROJCACHE_ROOT: process.env.DSH_SUBAGENT_CLEANER_PROJCACHE_ROOT,
+  }
+  delete process.env.DSH_HOME
+  delete process.env.DSH_PROFILE
+  delete process.env.DSH_SUBAGENT_CLEANER_SESSIONS_ROOT
+  delete process.env.DSH_SUBAGENT_CLEANER_PROJCACHE_ROOT
+  try {
+    let serviceAvailable = false
+    let svcRoute = null
+    const svcStateFile = path.join(tmpHome, 'svc-state.json')
+    hostMod.apply({
+      logger: { info() {}, warn(m) { throw new Error('unexpected host warn: ' + m) } },
+      get(name) {
+        if (name === 'sessionPersistence' && serviceAvailable) return { root: svcSessions }
+        return undefined
+      },
+      inject(names, cb) {
+        assert.deepEqual(names, ['webServer'])
+        cb({
+          effect(fn) { fn() },
+          webServer: { register(r) { svcRoute = r; return () => {} } },
+        })
+      },
+    }, { stateFile: svcStateFile })
+    assert(svcRoute, 'lazy host route registered')
+
+    const resA = mockRes()
+    await svcRoute.handler({ method: 'GET', url: '/subagent-cleaner/api/health' }, resA)
+    const healthA = JSON.parse(resA.body)
+    assert.equal(healthA.version, '1.2.2')
+    assert.equal(healthA.paths.sessionsRoot, path.join(os.homedir(), '.dsh', 'sessions'), 'before the service exists, falls back to the OS home .dsh')
+    assert.equal(healthA.paths.projCacheRoot, path.join(os.homedir(), '.dsh', 'storages', 'session_projcache', 'sessions'))
+
+    serviceAvailable = true
+    const resB = mockRes()
+    await svcRoute.handler({ method: 'GET', url: '/subagent-cleaner/api/health' }, resB)
+    const healthB = JSON.parse(resB.body)
+    assert.equal(healthB.paths.sessionsRoot, svcSessions, 'uses the live sessionPersistence root once available')
+    assert.equal(healthB.paths.projCacheRoot, svcProjCache)
+
+    const pr = await postJson(svcRoute, '/subagent-cleaner/api/purge', { ids: [ID_SVC] })
+    assert.equal(pr.status, 200)
+    assert.equal(pr.body.results[0].ok, true, JSON.stringify(pr.body.results[0]))
+    assert.equal(fs.existsSync(svcDir), false, 'purge used the lazily resolved service root')
+    assert.equal(fs.existsSync(path.join(svcProjCache, hostMod.encodeSegment(ID_SVC) + '.json')), false)
+  } finally {
+    for (const k of Object.keys(savedEnv)) {
+      if (savedEnv[k] === undefined) delete process.env[k]
+      else process.env[k] = savedEnv[k]
+    }
+  }
+}
+console.log('✓ generic path resolution tests passed')
 
 // ── Pure client helpers test ─────────────────────────────────────────────────
 function loadClientModule() {
